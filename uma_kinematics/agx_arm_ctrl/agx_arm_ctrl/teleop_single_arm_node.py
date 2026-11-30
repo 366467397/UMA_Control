@@ -20,6 +20,9 @@ from std_msgs.msg import Header, Bool
 from sensor_msgs.msg import JointState
 from geometry_msgs.msg import PoseStamped
 
+from std_msgs.msg import Float64MultiArray  # 导入浮点数数组消息类型，用于收发6D位姿和增量
+from scipy.spatial.transform import Rotation as R  # 导入旋转矩阵与轴角(rotvec)互转工具
+
 try:
     from .transformations import (
         quaternion_from_euler,
@@ -906,6 +909,27 @@ class RosOperator(Node):
             0.05, self.publish_teleop_status_callback
         )
 
+        # 1. 在 RosOperator.__init__() 末尾追加参数、发布者和订阅者：
+        self.declare_parameter("lerobot_mode", True)  # 声明ROS2参数：是否开启LeRobot接管模式，默认True
+        self.lerobot_mode = bool(self.get_parameter("lerobot_mode").value)  # 读取并转换为布尔值
+
+        self.pub_curr_ee = self.create_publisher(  # 创建发布者：发布机械臂当前真实末端位姿
+            Float64MultiArray, f"/lerobot/{self.side}/curr_ee_pose", 10  # 消息类型、话题名(按left/right区分)、队列深度10
+        )
+        self.pub_uma_ee = self.create_publisher(  # 创建发布者：发布UMA主臂解算出的期望末端位姿
+            Float64MultiArray, f"/lerobot/{self.side}/uma_target_ee_pose", 10  # 仅在lerobot_mode=True时向外转发
+        )
+        self.create_subscription(  # 创建订阅者：接收LeRobot发来的6D相对末端增量指令
+            Float64MultiArray,  # 消息格式为 [dx, dy, dz, drx, dry, drz]
+            f"/lerobot/{self.side}/cmd_ee_delta",  # 订阅的话题名
+            self.lerobot_delta_callback,  # 收到指令后触发的回调函数
+            10,  # 队列深度10
+        )
+        self.create_subscription(  # 创建订阅者：接收LeRobot发来的回合复位指令
+            Bool, f"/lerobot/{self.side}/cmd_reset", self.lerobot_reset_callback, 1  # Bool为True时触发平滑回Home
+        )
+        self.latest_curr_ee_mat = None  # 缓存最新一帧的4x4当前末端位姿齐次变换矩阵
+
     def get_ee_pose_matrix_by_urdf(self, joint_list):
         """通过 URDF 计算关节对应的末端位姿矩阵(ee frame)。"""
         pin.forwardKinematics(
@@ -942,6 +966,14 @@ class RosOperator(Node):
         if not self.is_teleop_active:
             self.sync_ik_state = True
             self.inverse_solution.sync_state(q)
+
+        # 2. 在 RosOperator.joint_states_callback(self, msg) 末尾追加实时 FK 发布：
+        T_curr = self.get_ee_pose_matrix_by_urdf(q)  # 用URDF正运动学计算当前关节角q对应的4x4末端位姿矩阵
+        self.latest_curr_ee_mat = T_curr  # 更新缓存，供后续收到增量指令时作为基准位姿
+        rotvec = R.from_matrix(T_curr[:3, :3]).as_rotvec()  # 将3x3旋转矩阵转换为3维轴角(rotvec)，避免欧拉角死锁
+        ee_msg = Float64MultiArray()  # 实例化ROS2浮点数组消息
+        ee_msg.data = [*T_curr[:3, 3].tolist(), *rotvec.tolist()]  # 拼接平移[x,y,z]和轴角[rx,ry,rz]共6维数据
+        self.pub_curr_ee.publish(ee_msg)  # 发布当前真实末端位姿
 
     def has_fresh_feedback(self):
         return self.feedback_snapshot.is_fresh(

@@ -1,0 +1,174 @@
+#!/usr/bin/env python3  # 指定使用系统Python3解释器执行
+"""运行在 ROS 2 环境中的 ZMQ 桥接节点"""  # 模块说明
+import json  # 用于将字典序列化/反序列化为JSON字符串通过ZMQ传输
+import threading  # 用于启动后台线程接收LeRobot发来的动作指令
+import time  # 用于记录单调时间戳
+import numpy as np  # 用于矩阵和向量计算
+import zmq  # 导入ZeroMQ库实现跨进程低延迟通信
+from scipy.spatial.transform import Rotation as R  # 导入旋转矩阵与轴角转换工具
+
+import rclpy  # 导入ROS2 Python客户端库
+from rclpy.node import Node  # 导入ROS2节点基类
+from std_msgs.msg import Bool, Float64MultiArray  # 导入布尔和浮点数组消息类型
+from sensor_msgs.msg import JointState  # 导入关节状态消息类型
+
+
+def compute_delta_ee(curr_6d, target_6d):  # 计算目标位姿相对当前位姿的6D增量
+    """计算 target 相对 curr 的 6D 增量 [dx, dy, dz, drx, dry, drz]"""  # 函数说明
+    curr_p, curr_rv = np.array(curr_6d[:3]), np.array(curr_6d[3:6])  # 拆分当前位置和当前轴角
+    tgt_p, tgt_rv = np.array(target_6d[:3]), np.array(target_6d[3:6])  # 拆分目标位置和目标轴角
+    dp = tgt_p - curr_p  # 计算基座坐标系下的平移增量
+    R_delta = R.from_rotvec(tgt_rv).as_matrix() @ R.from_rotvec(curr_rv).as_matrix().T  # 计算增量旋转矩阵 R_tgt * R_curr^T
+    dr = R.from_matrix(R_delta).as_rotvec()  # 将增量旋转矩阵转回3维轴角
+    return [*dp.tolist(), *dr.tolist()]  # 返回6维增量列表
+
+
+class UmaLeRobotZmqBridge(Node):  # 定义ROS2桥接节点类
+    def __init__(self):  # 构造函数
+        super().__init__("uma_lerobot_zmq_bridge")  # 初始化ROS2节点名称
+
+        self.state = {  # 初始化状态缓存字典，集中存放双臂观测与遥操状态
+            "left_ee": [0.0] * 6,  # 左臂当前真实末端6D位姿
+            "right_ee": [0.0] * 6,  # 右臂当前真实末端6D位姿
+            "left_uma_ee": None,  # 左UMA主臂期望末端6D位姿
+            "right_uma_ee": None,  # 右UMA主臂期望末端6D位姿
+            "left_gripper": 0.0,  # 左臂当前真实夹爪开合度
+            "right_gripper": 0.0,  # 右臂当前真实夹爪开合度
+            "left_uma_gripper": 0.0,  # 左UMA主臂期望夹爪开合度
+            "right_uma_gripper": 0.0,  # 右UMA主臂期望夹爪开合度
+            "left_teleop_enable": False,  # 左臂遥操/人工介入使能标志
+            "right_teleop_enable": False,  # 右臂遥操/人工介入使能标志
+            "timestamp": 0.0,  # 最新一次状态更新的单调时间戳
+        }
+
+        for side in ("left", "right"):  # 循环为左右两侧创建相同的ROS2订阅者
+            self.create_subscription(  # 订阅当前真实末端位姿
+                Float64MultiArray,  # 消息类型
+                f"/lerobot/{side}/curr_ee_pose",  # 话题名
+                lambda msg, s=side: self._update(f"{s}_ee", list(msg.data[:6])),  # 回调：更新对应侧末端位姿
+                10,  # 队列深度
+            )
+            self.create_subscription(  # 订阅UMA主臂期望末端位姿
+                Float64MultiArray,  # 消息类型
+                f"/lerobot/{side}/uma_target_ee_pose",  # 话题名
+                lambda msg, s=side: self._update(f"{s}_uma_ee", list(msg.data[:6])),  # 回调：更新UMA目标位姿
+                10,  # 队列深度
+            )
+            self.create_subscription(  # 订阅遥操使能状态（作为HIL-SERL人工介入信号）
+                Bool,  # 消息类型
+                f"/{side}_teleop_enable",  # 话题名
+                lambda msg, s=side: self._update(f"{s}_teleop_enable", bool(msg.data)),  # 回调：更新介入标志
+                10,  # 队列深度
+            )
+            self.create_subscription(  # 订阅机械臂关节反馈以获取夹爪开合度
+                JointState,  # 消息类型
+                f"/feedback/joint_states_{side}",  # 话题名
+                lambda msg, s=side: self._update_gripper(s, msg),  # 回调：提取夹爪位置
+                10,  # 队列深度
+            )
+
+            self.create_subscription(  # 订阅UMA主臂换算好的目标夹爪宽度
+                JointState,  # 消息类型：uma_ros发布的夹爪指令为JointState
+                f"/lerobot/{side}/uma_gripper_cmd",  # 对应重映射后的nero_gripper_topic_name话题
+                lambda msg, s=side: self._update_uma_gripper(s, msg),  # 回调：给 {side}_uma_gripper 赋值
+                10,  # 队列深度
+            )
+
+        self.pub_delta = {  # 创建字典存放左右臂的末端增量发布者
+            side: self.create_publisher(  # 创建发布者
+                Float64MultiArray, f"/lerobot/{side}/cmd_ee_delta", 10  # 发给teleop_single_arm_node求解IK
+            )
+            for side in ("left", "right")  # 遍历左右两侧
+        }
+        self.pub_reset = {  # 创建字典存放左右臂的复位指令发布者
+            side: self.create_publisher(Bool, f"/lerobot/{side}/cmd_reset", 1)  # 发给teleop_single_arm_node执行复位
+            for side in ("left", "right")  # 遍历左右两侧
+        }
+
+        # 在 __init__ 中新增夹爪指令发布者（发给 agx_arm_ctrl 驱动真实夹爪）：
+        self.pub_gripper = {  # 存放左右臂夹爪控制发布者
+            side: self.create_publisher(  # 创建发布者
+                JointState, f"/control/joint_states_{side}", 10  # 发给agx_arm_ctrl原生夹爪控制话题
+            )
+            for side in ("left", "right")  # 遍历左右两侧
+        }
+
+        ctx = zmq.Context()  # 创建ZMQ上下文
+        self.zmq_pub = ctx.socket(zmq.PUB)  # 创建PUB套接字，用于向LeRobot广播状态
+        self.zmq_pub.bind("tcp://127.0.0.1:5555")  # 绑定本机5555端口
+
+        self.zmq_sub = ctx.socket(zmq.SUB)  # 创建SUB套接字，用于接收LeRobot发来的动作
+        self.zmq_sub.bind("tcp://127.0.0.1:5556")  # 绑定本机5556端口
+        self.zmq_sub.setsockopt_string(zmq.SUBSCRIBE, "")  # 订阅所有消息主题
+        self.zmq_sub.setsockopt(zmq.CONFLATE, 1)  # 仅保留队列中最新一帧，防止控制延迟堆积
+
+        self.create_timer(0.02, self.publish_state_zmq)  # 创建50Hz(20ms)定时器，定时向LeRobot推送状态
+        threading.Thread(target=self.recv_cmd_loop, daemon=True).start()  # 启动后台守护线程持续监听动作指令
+
+    def _update(self, key, val):  # 通用状态更新辅助方法
+        self.state[key] = val  # 写入最新值
+        self.state["timestamp"] = time.monotonic()  # 刷新单调时间戳
+
+    def _update_gripper(self, side, msg: JointState):  # 提取夹爪开合度
+        if len(msg.position) >= 7:  # Piper X前6维为关节，第7维(索引6)为夹爪
+            self.state[f"{side}_gripper"] = float(msg.position[6])  # 更新对应侧夹爪状态
+
+    def _update_uma_gripper(self, side, msg: JointState):  # 提取UMA手柄扳机对应的目标夹爪宽度
+        if len(msg.position) > 0:  # 确保位置数组非空
+            self.state[f"{side}_uma_gripper"] = float(msg.position[-1])  # 取夹爪目标值（通常为唯一元素或最后一维）
+
+    def publish_state_zmq(self):  # 定时打包并通过ZMQ发送状态给LeRobot
+        left_delta = (  # 计算左臂UMA相对增量
+            compute_delta_ee(self.state["left_ee"], self.state["left_uma_ee"])  # 遥操开启且有数据时计算增量
+            if self.state["left_teleop_enable"] and self.state["left_uma_ee"]  # 判断左臂是否处于遥操状态
+            else [0.0] * 6  # 未开启遥操时增量为0
+        )
+        right_delta = (  # 计算右臂UMA相对增量
+            compute_delta_ee(self.state["right_ee"], self.state["right_uma_ee"])  # 遥操开启且有数据时计算增量
+            if self.state["right_teleop_enable"] and self.state["right_uma_ee"]  # 判断右臂是否处于遥操状态
+            else [0.0] * 6  # 未开启遥操时增量为0
+        )
+        payload = {  # 组装发送给LeRobot的JSON数据结构
+            "obs_ee": self.state["left_ee"] + [self.state["left_gripper"]]  # 左臂6D位姿+1D夹爪
+                      + self.state["right_ee"] + [self.state["right_gripper"]],  # 右臂6D位姿+1D夹爪，共14维
+            "uma_delta": left_delta + [self.state["left_uma_gripper"]]  # 左臂6D增量+1D夹爪
+                         + right_delta + [self.state["right_uma_gripper"]],  # 右臂6D增量+1D夹爪，共14维
+            "is_intervention": self.state["left_teleop_enable"] or self.state["right_teleop_enable"],  # 任一侧使能即视为人工介入
+            "ts": self.state["timestamp"],  # 附带时间戳
+        }
+        self.zmq_pub.send_string(json.dumps(payload))  # 序列化为JSON字符串并广播
+
+    def recv_cmd_loop(self):  # 后台线程：持续接收LeRobot发来的控制指令
+        while rclpy.ok():  # 只要ROS2未关闭就持续循环
+            try:  # 捕获解析或通信异常，防止线程崩溃
+                cmd = json.loads(self.zmq_sub.recv_string())  # 阻塞接收并解析JSON指令
+                if cmd.get("reset", False):  # 如果收到复位标志
+                    for side in ("left", "right"):  # 遍历左右双臂
+                        self.pub_reset[side].publish(Bool(data=True))  # 发布复位指令
+                    continue  # 跳过本次动作下发，进入下一轮接收
+
+                action = cmd["action"]  # 取出14维动作数组（左7维 + 右7维）
+                for side, sl in (("left", slice(0, 6)), ("right", slice(7, 13))):  # 分别切片取出左右臂的6D增量
+                    msg = Float64MultiArray()  # 实例化ROS2数组消息
+                    msg.data = [float(v) for v in action[sl]]  # 填充6D增量数据
+                    self.pub_delta[side].publish(msg)  # 发布给对应侧的teleop_single_arm_node
+                    
+                for side, idx in (("left", 6), ("right", 13)):  # 左臂夹爪在索引6，右臂夹爪在索引13
+                    g_msg = JointState()  # 实例化JointState消息
+                    g_msg.name = ["gripper"]  # 填写夹爪关节名
+                    g_msg.position = [float(action[idx])]  # 填入LeRobot输出的夹爪目标宽度[0.0, 0.07]
+                    self.pub_gripper[side].publish(g_msg)  # 发布给agx_arm_ctrl执行夹爪开合
+            except Exception as e:  # 捕获异常
+                self.get_logger().warning(f"ZMQ recv error: {e}")  # 打印警告日志
+
+
+def main():  # 脚本入口函数
+    rclpy.init()  # 初始化ROS2客户端
+    node = UmaLeRobotZmqBridge()  # 实例化桥接节点
+    rclpy.spin(node)  # 进入事件循环处理ROS2回调与定时器
+    node.destroy_node()  # 销毁节点释放资源
+    rclpy.shutdown()  # 关闭ROS2
+
+
+if __name__ == "__main__":  # 直接运行脚本时执行
+    main()  # 调用主函数
