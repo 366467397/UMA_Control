@@ -59,7 +59,7 @@ except ImportError:  # Support execution as the installed ROS script.
         build_live_reference_matrices,
         feedback_is_fresh,
     )
-from rclpy.executors import MultiThreadedExecutor
+from rclpy.executors import SingleThreadedExecutor
 from std_srvs.srv import Trigger
 
 
@@ -1209,7 +1209,7 @@ def main(args=None):
     try:
         teleop_node = RosOperator()
         # Multi-threaded executor
-        executor = MultiThreadedExecutor()
+        executor = SingleThreadedExecutor()
 
         executor.add_node(teleop_node)
         executor.spin()
