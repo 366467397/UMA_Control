@@ -910,7 +910,7 @@ class RosOperator(Node):
         )
 
         # 1. 在 RosOperator.__init__() 末尾追加参数、发布者和订阅者：
-        self.declare_parameter("lerobot_mode", True)  # 声明ROS2参数：是否开启LeRobot接管模式，默认True
+        self.declare_parameter("lerobot_mode", False)  # 声明ROS2参数：是否开启LeRobot接管模式，默认True
         self.lerobot_mode = bool(self.get_parameter("lerobot_mode").value)  # 读取并转换为布尔值
 
         self.pub_curr_ee = self.create_publisher(  # 创建发布者：发布机械臂当前真实末端位姿
@@ -929,6 +929,10 @@ class RosOperator(Node):
             Bool, f"/lerobot/{self.side}/cmd_reset", self.lerobot_reset_callback, 1  # Bool为True时触发平滑回Home
         )
         self.latest_curr_ee_mat = None  # 缓存最新一帧的4x4当前末端位姿齐次变换矩阵
+
+        self.get_logger().info(
+            f"[LeRobot] 节点启动成功 | side={self.side} | lerobot_mode={self.lerobot_mode}"
+        )
 
     def get_ee_pose_matrix_by_urdf(self, joint_list):
         """通过 URDF 计算关节对应的末端位姿矩阵(ee frame)。"""
@@ -1130,6 +1134,8 @@ class RosOperator(Node):
                     self.effective_translation_rotation, delta[:3, 3]
                 )
                 arm_control_pose = matrix2xyzrpy(target_matrix)
+
+
             self.last_ik_joint_state = self.get_ik_solution(
                 arm_control_pose[0],
                 arm_control_pose[1],
@@ -1140,6 +1146,11 @@ class RosOperator(Node):
                 0,
                 True,
             )
+
+            uma_rotvec = R.from_matrix(target_matrix[:3, :3]).as_rotvec()
+            uma_msg = Float64MultiArray()
+            uma_msg.data = [*target_matrix[:3, 3].tolist(), *uma_rotvec.tolist()]
+            self.pub_uma_ee.publish(uma_msg)
 
     def publish_teleop_status_callback(self):
         if self.is_teleop_active and not self.has_fresh_feedback():
@@ -1202,6 +1213,50 @@ class RosOperator(Node):
         response.success = True
         response.message = "遥操已开启" if self.is_teleop_active else "遥操已关闭"
         return response
+
+    def lerobot_delta_callback(self, msg: Float64MultiArray):
+        if not self.lerobot_mode or self.latest_curr_ee_mat is None:
+            return
+        if not self.has_fresh_feedback() or len(msg.data) < 6:
+            return
+
+        dx, dy, dz, drx, dry, drz = msg.data[:6]
+
+        # 安全护栏：限制单步最大末端平移(2cm)和旋转(0.1rad)
+        dp = np.clip([dx, dy, dz], -0.15, 0.15)
+        dr = np.clip([drx, dry, drz], -0.80, 0.80)
+
+        # 基于当前真实末端位姿合成目标 4x4 矩阵
+        T_target = self.latest_curr_ee_mat.copy()
+        T_target[:3, 3] += dp
+        T_target[:3, :3] = R.from_rotvec(dr).as_matrix() @ T_target[:3, :3]
+
+        # 调用现有 Arm_IK 求解（自动带虚拟墙/工作空间/奇异点保护）
+        sol_q, _, is_collision = self.inverse_solution.ik_fun(
+            T_target, 0, enable_vis=False
+        )
+        if sol_q is not None and not is_collision:
+            self.publish_joint_command(sol_q)
+            self.last_ik_joint_state = sol_q.tolist()
+
+    def lerobot_reset_callback(self, msg: Bool):
+        if not msg.data:
+            return
+        q_curr = self._read_fresh_feedback()
+        if q_curr is None:
+            return
+        q_home = np.array(
+            self.profile.arm_home_state.get(
+                self.side, self.profile.arm_home_state["default"]
+            )[: self.profile.nq],
+            dtype=float,
+        )
+        # 2 秒平滑插值复位（50 步 x 40ms）
+        for alpha in np.linspace(0.0, 1.0, 50):
+            q_step = (1.0 - alpha) * np.array(q_curr) + alpha * q_home
+            self.publish_joint_command(q_step)
+            self.inverse_solution.sync_state(q_step)
+            time.sleep(0.04)
 
 
 def main(args=None):

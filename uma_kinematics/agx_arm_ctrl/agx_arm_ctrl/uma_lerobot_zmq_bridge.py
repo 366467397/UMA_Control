@@ -11,6 +11,7 @@ import rclpy  # 导入ROS2 Python客户端库
 from rclpy.node import Node  # 导入ROS2节点基类
 from std_msgs.msg import Bool, Float64MultiArray  # 导入布尔和浮点数组消息类型
 from sensor_msgs.msg import JointState  # 导入关节状态消息类型
+from uma_msgs.msg import HandleState
 
 
 def compute_delta_ee(curr_6d, target_6d):  # 计算目标位姿相对当前位姿的6D增量
@@ -38,8 +39,13 @@ class UmaLeRobotZmqBridge(Node):  # 定义ROS2桥接节点类
             "right_uma_gripper": 0.0,  # 右UMA主臂期望夹爪开合度
             "left_teleop_enable": False,  # 左臂遥操/人工介入使能标志
             "right_teleop_enable": False,  # 右臂遥操/人工介入使能标志
+            "left_outside_seq": 0,   # 左臂外侧键触发递增序列号（取消/重录当前回合）
+            "right_outside_seq": 0,  # 右臂外侧键触发递增序列号（进入下一回合）
             "timestamp": 0.0,  # 最新一次状态更新的单调时间戳
         }
+
+        # 记录上一次的按键接收计数，用于边沿检测（防止重复触发）
+        self._last_key_cnt = {"left": None, "right": None}
 
         for side in ("left", "right"):  # 循环为左右两侧创建相同的ROS2订阅者
             self.create_subscription(  # 订阅当前真实末端位姿
@@ -73,6 +79,21 @@ class UmaLeRobotZmqBridge(Node):  # 定义ROS2桥接节点类
                 lambda msg, s=side: self._update_uma_gripper(s, msg),  # 回调：给 {side}_uma_gripper 赋值
                 10,  # 队列深度
             )
+
+        # 订阅左右 UMA 手柄原始状态话题（默认节点名为 uma_l / uma_r）
+        # 左臂外侧键对应 key1 (0x01)，右臂外侧键对应 key2 (0x02)
+        self.create_subscription(
+            HandleState,
+            "/uma_l/handle_state",
+            lambda msg: self._on_handle_state("left", msg.key1_receive_count, msg.key1_click_type),
+            10,
+        )
+        self.create_subscription(
+            HandleState,
+            "/uma_r/handle_state",
+            lambda msg: self._on_handle_state("right", msg.key2_receive_count, msg.key2_click_type),
+            10,
+        )
 
         self.pub_delta = {  # 创建字典存放左右臂的末端增量发布者
             side: self.create_publisher(  # 创建发布者
@@ -117,6 +138,30 @@ class UmaLeRobotZmqBridge(Node):  # 定义ROS2桥接节点类
         if len(msg.position) > 0:  # 确保位置数组非空
             self.state[f"{side}_uma_gripper"] = float(msg.position[-1])  # 取夹爪目标值（通常为唯一元素或最后一维）
 
+            # 【新增】遥操激活时，直接透传给 agx_arm_ctrl 驱动控制真实夹爪
+            if self.state[f"{side}_teleop_enable"]:
+                self.pub_gripper[side].publish(msg)
+
+    def _on_handle_state(self, side: str, recv_count: int, click_type: int):
+        """检测外侧按键边沿触发（click_type: 1=单击, 2=双击, 3=长按）"""
+        last_cnt = self._last_key_cnt[side]
+        if last_cnt is None:
+            # 首次收到消息只同步计数器，避免节点刚启动时误触发
+            self._last_key_cnt[side] = recv_count
+            return
+
+        if recv_count != last_cnt:
+            self._last_key_cnt[side] = recv_count
+            # 默认设置为单击 (click_type == 1) 触发；如需双击触发请改为 click_type == 2
+            if click_type == 1:
+                seq_key = f"{side}_outside_seq"
+                self.state[seq_key] += 1
+                self.state["timestamp"] = time.monotonic()
+                action_desc = "取消/重录当前回合" if side == "left" else "进入下一回合"
+                self.get_logger().info(
+                    f"[{side.upper()} 外侧键单击] 触发: {action_desc} (seq={self.state[seq_key]})"
+                )
+
     def publish_state_zmq(self):  # 定时打包并通过ZMQ发送状态给LeRobot
         left_delta = (  # 计算左臂UMA相对增量
             compute_delta_ee(self.state["left_ee"], self.state["left_uma_ee"])  # 遥操开启且有数据时计算增量
@@ -134,8 +179,11 @@ class UmaLeRobotZmqBridge(Node):  # 定义ROS2桥接节点类
             "uma_delta": left_delta + [self.state["left_uma_gripper"]]  # 左臂6D增量+1D夹爪
                          + right_delta + [self.state["right_uma_gripper"]],  # 右臂6D增量+1D夹爪，共14维
             "is_intervention": self.state["left_teleop_enable"] or self.state["right_teleop_enable"],  # 任一侧使能即视为人工介入
+            "left_outside_seq": self.state["left_outside_seq"],    # 新增
+            "right_outside_seq": self.state["right_outside_seq"],  # 新增
             "ts": self.state["timestamp"],  # 附带时间戳
         }
+        self.get_logger().info(json.dumps(payload), throttle_duration_sec=1.0)
         self.zmq_pub.send_string(json.dumps(payload))  # 序列化为JSON字符串并广播
 
     def recv_cmd_loop(self):  # 后台线程：持续接收LeRobot发来的控制指令
@@ -146,6 +194,10 @@ class UmaLeRobotZmqBridge(Node):  # 定义ROS2桥接节点类
                     for side in ("left", "right"):  # 遍历左右双臂
                         self.pub_reset[side].publish(Bool(data=True))  # 发布复位指令
                     continue  # 跳过本次动作下发，进入下一轮接收
+
+                # 【新增安全门控】如果 UMA 遥操正在激活，说明当前由 UMA_Control 原生接管，忽略 LeRobot 下发的动作
+                if self.state["left_teleop_enable"] or self.state["right_teleop_enable"]:
+                    continue
 
                 action = cmd["action"]  # 取出14维动作数组（左7维 + 右7维）
                 for side, sl in (("left", slice(0, 6)), ("right", slice(7, 13))):  # 分别切片取出左右臂的6D增量

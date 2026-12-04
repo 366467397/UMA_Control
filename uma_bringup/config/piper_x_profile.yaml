@@ -26,12 +26,74 @@ handle:
 
 safety:
   safety_frames:
-    wrist_safety_point: joint5
+    wrist_safety_point: joint6
   virtual_walls: []
   workspace:                                    # 示例范围，按实际安装使用安全空间编辑器修改
-    frame: base_link
-    type: box
-    min: [-0.32194583416, -0.149946143478, -0.075695848465]
-    max: [0.27805416584, 0.150053856522, 0.624304151535]
-    margin: 0.02
-    protected_frames: [link3]
+    # frame: base_link
+    # type: box
+    # min: [-0.32194583416, -0.149946143478, -0.075695848465]
+    # max: [0.27805416584, 0.150053856522, 0.624304151535]
+    # margin: 0.02
+    # protected_frames: [link3]
+
+    # left:
+    #   frame: base_link
+    #   type: box
+    #   min:
+    #   - 0.08
+    #   - -0.3
+    #   - 0.08
+    #   max:
+    #   - 0.5
+    #   - 0.25
+    #   - 0.25
+    #   margin: 0.02
+    #   protected_frames:
+    #   - ee
+    #   - link3
+    # right:
+    #   frame: base_link
+    #   type: box
+    #   min:
+    #   - 0.08
+    #   - -0.4
+    #   - 0.08
+    #   max:
+    #   - 0.5
+    #   - 0.2
+    #   - 0.25
+    #   margin: 0.02
+    #   protected_frames:
+    #   - ee
+    #   - link3
+
+    left:
+      frame: base_link
+      type: box
+      min:
+      - 0.08
+      - -0.35
+      - 0.12
+      max:
+      - 0.5
+      - 0.25
+      - 0.40
+      margin: 0.02
+      protected_frames:
+      - ee
+      #- link5
+    right:
+      frame: base_link
+      type: box
+      min:
+      - 0.08
+      - -0.4
+      - 0.12
+      max:
+      - 0.5
+      - 0.35
+      - 0.40
+      margin: 0.02
+      protected_frames:
+      - ee
+      #- link5

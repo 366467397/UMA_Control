@@ -32,7 +32,7 @@ setup(
         'console_scripts': [
             'agx_arm_ctrl_single = agx_arm_ctrl.agx_arm_ctrl_single_node:main',
             'teleop_single_arm = agx_arm_ctrl.teleop_single_arm_node:main',
-            'uma_lerobot_zmq_bridge = agx_arm_ctrl.uma_lerobot_zmq_bridge:main',
+            #'uma_lerobot_zmq_bridge = agx_arm_ctrl.uma_lerobot_zmq_bridge:main',
         ],
     },
 )
