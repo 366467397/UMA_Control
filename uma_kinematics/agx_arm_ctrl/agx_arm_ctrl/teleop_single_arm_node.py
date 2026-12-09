@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import json
 import math
 from dataclasses import replace
 import time
@@ -910,7 +911,7 @@ class RosOperator(Node):
         )
 
         # 1. 在 RosOperator.__init__() 末尾追加参数、发布者和订阅者：
-        self.declare_parameter("lerobot_mode", False)  # 声明ROS2参数：是否开启LeRobot接管模式，默认True
+        self.declare_parameter("lerobot_mode", True)  # 声明ROS2参数：是否开启LeRobot接管模式，默认True
         self.lerobot_mode = bool(self.get_parameter("lerobot_mode").value)  # 读取并转换为布尔值
 
         self.pub_curr_ee = self.create_publisher(  # 创建发布者：发布机械臂当前真实末端位姿
@@ -1223,8 +1224,8 @@ class RosOperator(Node):
         dx, dy, dz, drx, dry, drz = msg.data[:6]
 
         # 安全护栏：限制单步最大末端平移(2cm)和旋转(0.1rad)
-        dp = np.clip([dx, dy, dz], -0.15, 0.15)
-        dr = np.clip([drx, dry, drz], -0.80, 0.80)
+        dp = np.clip([dx, dy, dz], -0.05, 0.05)
+        dr = np.clip([drx, dry, drz], -0.20, 0.20)
 
         # 基于当前真实末端位姿合成目标 4x4 矩阵
         T_target = self.latest_curr_ee_mat.copy()
@@ -1235,6 +1236,18 @@ class RosOperator(Node):
         sol_q, _, is_collision = self.inverse_solution.ik_fun(
             T_target, 0, enable_vis=False
         )
+
+        # if sol_q is None:
+        #     self.get_logger().warning(
+        #         f"[{self.side}] IK 求解失败 (sol_q is None), T_target_pos={T_target[:3, 3].round(4).tolist()}",
+        #         throttle_duration_sec=1.0,
+        #     )
+        # else:
+        #     self.get_logger().info(
+        #         f"[{self.side}] sol_q={np.round(sol_q, 4).tolist()}, collision={is_collision}",
+        #         throttle_duration_sec=1.0,
+        #     )
+        
         if sol_q is not None and not is_collision:
             self.publish_joint_command(sol_q)
             self.last_ik_joint_state = sol_q.tolist()

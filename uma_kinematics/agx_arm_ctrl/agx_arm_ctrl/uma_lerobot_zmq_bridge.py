@@ -126,6 +126,25 @@ class UmaLeRobotZmqBridge(Node):  # 定义ROS2桥接节点类
         self.create_timer(0.02, self.publish_state_zmq)  # 创建50Hz(20ms)定时器，定时向LeRobot推送状态
         threading.Thread(target=self.recv_cmd_loop, daemon=True).start()  # 启动后台守护线程持续监听动作指令
 
+        self.pub_move_js = {
+            side: self.create_publisher(JointState, f"/control/move_js_{side}", 10)
+            for side in ("left", "right")
+        }
+
+        # 订阅 teleop_single_arm_node 输出的 raw IK 关节角
+        for side in ("left", "right"):
+            self.create_subscription(
+                JointState,
+                f"/control/joint_states_{side}_raw",
+                lambda msg, s=side: self._forward_raw_ik(s, msg),
+                10,
+            )
+
+    def _forward_raw_ik(self, side: str, msg: JointState):
+        # 仅在 UMA 手柄遥操未激活时（LeRobot 推理/回零接管阶段），将 IK 结果转发给底层驱动
+        if not self.state["left_teleop_enable"] and not self.state["right_teleop_enable"]:
+            self.pub_move_js[side].publish(msg)
+
     def _update(self, key, val):  # 通用状态更新辅助方法
         self.state[key] = val  # 写入最新值
         self.state["timestamp"] = time.monotonic()  # 刷新单调时间戳
@@ -163,27 +182,27 @@ class UmaLeRobotZmqBridge(Node):  # 定义ROS2桥接节点类
                 )
 
     def publish_state_zmq(self):  # 定时打包并通过ZMQ发送状态给LeRobot
-        left_delta = (  # 计算左臂UMA相对增量
-            compute_delta_ee(self.state["left_ee"], self.state["left_uma_ee"])  # 遥操开启且有数据时计算增量
-            if self.state["left_teleop_enable"] and self.state["left_uma_ee"]  # 判断左臂是否处于遥操状态
-            else [0.0] * 6  # 未开启遥操时增量为0
+        left_uma_abs = (
+            self.state["left_uma_ee"]
+            if (self.state["left_teleop_enable"] and self.state["left_uma_ee"] is not None)
+            else self.state["left_ee"]
         )
-        right_delta = (  # 计算右臂UMA相对增量
-            compute_delta_ee(self.state["right_ee"], self.state["right_uma_ee"])  # 遥操开启且有数据时计算增量
-            if self.state["right_teleop_enable"] and self.state["right_uma_ee"]  # 判断右臂是否处于遥操状态
-            else [0.0] * 6  # 未开启遥操时增量为0
+        right_uma_abs = (
+            self.state["right_uma_ee"]
+            if (self.state["right_teleop_enable"] and self.state["right_uma_ee"] is not None)
+            else self.state["right_ee"]
         )
         payload = {  # 组装发送给LeRobot的JSON数据结构
             "obs_ee": self.state["left_ee"] + [self.state["left_gripper"]]  # 左臂6D位姿+1D夹爪
                       + self.state["right_ee"] + [self.state["right_gripper"]],  # 右臂6D位姿+1D夹爪，共14维
-            "uma_delta": left_delta + [self.state["left_uma_gripper"]]  # 左臂6D增量+1D夹爪
-                         + right_delta + [self.state["right_uma_gripper"]],  # 右臂6D增量+1D夹爪，共14维
+            "uma_abs": left_uma_abs + [self.state["left_uma_gripper"]]  # 左臂6D增量+1D夹爪
+                         + right_uma_abs + [self.state["right_uma_gripper"]],  # 右臂6D增量+1D夹爪，共14维
             "is_intervention": self.state["left_teleop_enable"] or self.state["right_teleop_enable"],  # 任一侧使能即视为人工介入
             "left_outside_seq": self.state["left_outside_seq"],    # 新增
             "right_outside_seq": self.state["right_outside_seq"],  # 新增
             "ts": self.state["timestamp"],  # 附带时间戳
         }
-        self.get_logger().info(json.dumps(payload), throttle_duration_sec=1.0)
+        #self.get_logger().info(json.dumps(payload), throttle_duration_sec=1.0)
         self.zmq_pub.send_string(json.dumps(payload))  # 序列化为JSON字符串并广播
 
     def recv_cmd_loop(self):  # 后台线程：持续接收LeRobot发来的控制指令
@@ -201,9 +220,18 @@ class UmaLeRobotZmqBridge(Node):  # 定义ROS2桥接节点类
 
                 action = cmd["action"]  # 取出14维动作数组（左7维 + 右7维）
                 for side, sl in (("left", slice(0, 6)), ("right", slice(7, 13))):  # 分别切片取出左右臂的6D增量
-                    msg = Float64MultiArray()  # 实例化ROS2数组消息
-                    msg.data = [float(v) for v in action[sl]]  # 填充6D增量数据
-                    self.pub_delta[side].publish(msg)  # 发布给对应侧的teleop_single_arm_node
+                    # msg = Float64MultiArray()  # 实例化ROS2数组消息
+                    # msg.data = [float(v) for v in action[sl]]  # 填充6D增量数据
+                    # self.pub_delta[side].publish(msg)  # 发布给对应侧的teleop_single_arm_node
+                    
+                    target_abs_6d = [float(v) for v in action[sl]]
+                    curr_abs_6d = self.state[f"{side}_ee"]
+                    # 将模型预测的目标绝对位姿转换为相对当前从臂位姿的 6D 增量，发给 IK 节点
+                    delta_6d = compute_delta_ee(curr_abs_6d, target_abs_6d)
+
+                    msg = Float64MultiArray()
+                    msg.data = delta_6d
+                    self.pub_delta[side].publish(msg)
                     
                 for side, idx in (("left", 6), ("right", 13)):  # 左臂夹爪在索引6，右臂夹爪在索引13
                     g_msg = JointState()  # 实例化JointState消息
