@@ -220,18 +220,18 @@ class UmaLeRobotZmqBridge(Node):  # 定义ROS2桥接节点类
 
                 action = cmd["action"]  # 取出14维动作数组（左7维 + 右7维）
                 for side, sl in (("left", slice(0, 6)), ("right", slice(7, 13))):  # 分别切片取出左右臂的6D增量
-                    # msg = Float64MultiArray()  # 实例化ROS2数组消息
-                    # msg.data = [float(v) for v in action[sl]]  # 填充6D增量数据
-                    # self.pub_delta[side].publish(msg)  # 发布给对应侧的teleop_single_arm_node
+                    msg = Float64MultiArray()  # 实例化ROS2数组消息
+                    msg.data = [float(v) for v in action[sl]]  # 填充6D增量数据
+                    self.pub_delta[side].publish(msg)  # 发布给对应侧的teleop_single_arm_node
                     
-                    target_abs_6d = [float(v) for v in action[sl]]
-                    curr_abs_6d = self.state[f"{side}_ee"]
-                    # 将模型预测的目标绝对位姿转换为相对当前从臂位姿的 6D 增量，发给 IK 节点
-                    delta_6d = compute_delta_ee(curr_abs_6d, target_abs_6d)
+                    # target_abs_6d = [float(v) for v in action[sl]]
+                    # curr_abs_6d = self.state[f"{side}_ee"]
+                    # # 将模型预测的目标绝对位姿转换为相对当前从臂位姿的 6D 增量，发给 IK 节点
+                    # delta_6d = compute_delta_ee(curr_abs_6d, target_abs_6d)
 
-                    msg = Float64MultiArray()
-                    msg.data = delta_6d
-                    self.pub_delta[side].publish(msg)
+                    # msg = Float64MultiArray()
+                    # msg.data = delta_6d
+                    # self.pub_delta[side].publish(msg)
                     
                 for side, idx in (("left", 6), ("right", 13)):  # 左臂夹爪在索引6，右臂夹爪在索引13
                     g_msg = JointState()  # 实例化JointState消息
