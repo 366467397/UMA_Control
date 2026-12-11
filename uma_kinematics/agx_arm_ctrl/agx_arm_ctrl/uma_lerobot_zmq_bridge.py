@@ -114,6 +114,13 @@ class UmaLeRobotZmqBridge(Node):  # 定义ROS2桥接节点类
             for side in ("left", "right")  # 遍历左右两侧
         }
 
+        # 【新增】20Hz -> 200Hz 插值状态缓存
+        self.rl_step_dt = 0.05  # SAC 步长 50ms (20Hz)
+        self.interp = {
+            side: {"start": None, "target": None, "slerp": None, "t0": 0.0}
+            for side in ("left", "right")
+        }
+
         ctx = zmq.Context()  # 创建ZMQ上下文
         self.zmq_pub = ctx.socket(zmq.PUB)  # 创建PUB套接字，用于向LeRobot广播状态
         self.zmq_pub.bind("tcp://127.0.0.1:5555")  # 绑定本机5555端口
@@ -124,6 +131,7 @@ class UmaLeRobotZmqBridge(Node):  # 定义ROS2桥接节点类
         self.zmq_sub.setsockopt(zmq.CONFLATE, 1)  # 仅保留队列中最新一帧，防止控制延迟堆积
 
         self.create_timer(0.02, self.publish_state_zmq)  # 创建50Hz(20ms)定时器，定时向LeRobot推送状态
+        self.create_timer(0.005, self.interp_pub_loop)     # 【新增】200Hz 细分插值发增量给 IK
         threading.Thread(target=self.recv_cmd_loop, daemon=True).start()  # 启动后台守护线程持续监听动作指令
 
         self.pub_move_js = {
@@ -240,6 +248,30 @@ class UmaLeRobotZmqBridge(Node):  # 定义ROS2桥接节点类
                     self.pub_gripper[side].publish(g_msg)  # 发布给agx_arm_ctrl执行夹爪开合
             except Exception as e:  # 捕获异常
                 self.get_logger().warning(f"ZMQ recv error: {e}")  # 打印警告日志
+
+    def interp_pub_loop(self):
+        """200Hz 定时器：将 50ms 的目标轨迹细分，计算相对当前实际位姿的微增量发给 IK"""
+        if self.state["left_teleop_enable"] or self.state["right_teleop_enable"]:
+            return
+
+        now = time.monotonic()
+        for side in ("left", "right"):
+            it = self.interp[side]
+            if it["target"] is None:
+                continue
+
+            # 进度限制在 [0, 1]，超时 50ms 自动停在终点，防止推理卡顿时飞车
+            alpha = min(max((now - it["t0"]) / self.rl_step_dt, 0.0), 1.0)
+            des_p = (1.0 - alpha) * it["start"] + alpha * it["target"]
+            des_rv = it["slerp"]([alpha]).as_rotvec()[0]
+            des_6d = [*des_p.tolist(), *des_rv.tolist()]
+
+            # 计算期望插值点相对当前真实位姿的 6D 增量（自带闭环位置纠偏）
+            delta_6d = compute_delta_ee(self.state[f"{side}_ee"], des_6d)
+
+            msg = Float64MultiArray()
+            msg.data = delta_6d
+            self.pub_delta[side].publish(msg)
 
 
 def main():  # 脚本入口函数
