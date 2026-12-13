@@ -12,6 +12,7 @@ from rclpy.node import Node  # 导入ROS2节点基类
 from std_msgs.msg import Bool, Float64MultiArray  # 导入布尔和浮点数组消息类型
 from sensor_msgs.msg import JointState  # 导入关节状态消息类型
 from uma_msgs.msg import HandleState
+from scipy.spatial.transform import Rotation as R, Slerp
 
 
 def compute_delta_ee(curr_6d, target_6d):  # 计算目标位姿相对当前位姿的6D增量
@@ -219,27 +220,35 @@ class UmaLeRobotZmqBridge(Node):  # 定义ROS2桥接节点类
                 cmd = json.loads(self.zmq_sub.recv_string())  # 阻塞接收并解析JSON指令
                 if cmd.get("reset", False):  # 如果收到复位标志
                     for side in ("left", "right"):  # 遍历左右双臂
+                        self.interp[side]["target"] = None  # 复位时清空插值目标
                         self.pub_reset[side].publish(Bool(data=True))  # 发布复位指令
                     continue  # 跳过本次动作下发，进入下一轮接收
 
                 # 【新增安全门控】如果 UMA 遥操正在激活，说明当前由 UMA_Control 原生接管，忽略 LeRobot 下发的动作
                 if self.state["left_teleop_enable"] or self.state["right_teleop_enable"]:
+                    for side in ("left", "right"):
+                        self.interp[side]["target"] = None  # 清空插值目标，防止 LeRobot 的动作干扰遥操
                     continue
 
                 action = cmd["action"]  # 取出14维动作数组（左7维 + 右7维）
-                for side, sl in (("left", slice(0, 6)), ("right", slice(7, 13))):  # 分别切片取出左右臂的6D增量
-                    msg = Float64MultiArray()  # 实例化ROS2数组消息
-                    msg.data = [float(v) for v in action[sl]]  # 填充6D增量数据
-                    self.pub_delta[side].publish(msg)  # 发布给对应侧的teleop_single_arm_node
-                    
-                    # target_abs_6d = [float(v) for v in action[sl]]
-                    # curr_abs_6d = self.state[f"{side}_ee"]
-                    # # 将模型预测的目标绝对位姿转换为相对当前从臂位姿的 6D 增量，发给 IK 节点
-                    # delta_6d = compute_delta_ee(curr_abs_6d, target_abs_6d)
+                now = time.monotonic()
+                
+                for side, sl in (("left", slice(0, 6)), ("right", slice(7, 13))):
+                    dp = np.array(action[sl][:3], dtype=float)
+                    dr = np.array(action[sl][3:6], dtype=float)
 
-                    # msg = Float64MultiArray()
-                    # msg.data = delta_6d
-                    # self.pub_delta[side].publish(msg)
+                    # 以当前真实末端位姿为起点，计算 50ms 后的目标绝对位姿
+                    curr = self.state[f"{side}_ee"]
+                    start_p, start_r = np.array(curr[:3]), R.from_rotvec(curr[3:6])
+                    target_p = start_p + dp
+                    target_r = R.from_rotvec(dr) * start_r
+
+                    self.interp[side] = {
+                        "start": start_p,
+                        "target": target_p,
+                        "slerp": Slerp([0.0, 1.0], R.from_matrix([start_r.as_matrix(), target_r.as_matrix()])),
+                        "t0": now,
+                    }
                     
                 for side, idx in (("left", 6), ("right", 13)):  # 左臂夹爪在索引6，右臂夹爪在索引13
                     g_msg = JointState()  # 实例化JointState消息
