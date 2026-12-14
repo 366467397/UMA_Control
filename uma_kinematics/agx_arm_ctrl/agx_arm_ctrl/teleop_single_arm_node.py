@@ -1224,8 +1224,8 @@ class RosOperator(Node):
         dx, dy, dz, drx, dry, drz = msg.data[:6]
 
         # 安全护栏：限制单步最大末端平移(2cm)和旋转(0.1rad)
-        dp = np.clip([dx, dy, dz], -0.05, 0.05)
-        dr = np.clip([drx, dry, drz], -0.20, 0.20)
+        dp = np.clip([dx, dy, dz], -0.02, 0.02)
+        dr = np.clip([drx, dry, drz], -0.10, 0.10)
 
         # 基于当前真实末端位姿合成目标 4x4 矩阵
         T_target = self.latest_curr_ee_mat.copy()
