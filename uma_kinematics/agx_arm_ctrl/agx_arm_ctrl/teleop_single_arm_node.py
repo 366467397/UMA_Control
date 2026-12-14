@@ -1223,6 +1223,11 @@ class RosOperator(Node):
 
         dx, dy, dz, drx, dry, drz = msg.data[:6]
 
+        # 【新增底层死区保护】如果收到的增量极小（零动作），直接跳过 IK 求解与关节下发
+        # 避免 IPOPT 求解器因奇异点惩罚/肘部惩罚的梯度产生零空间关节漂移
+        if np.linalg.norm([dx, dy, dz]) < 5e-5 and np.linalg.norm([drx, dry, drz]) < 5e-4:
+            return
+
         # 安全护栏：限制单步最大末端平移(2cm)和旋转(0.1rad)
         dp = np.clip([dx, dy, dz], -0.02, 0.02)
         dr = np.clip([drx, dry, drz], -0.10, 0.10)

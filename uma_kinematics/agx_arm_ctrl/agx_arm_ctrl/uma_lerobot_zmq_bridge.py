@@ -211,7 +211,7 @@ class UmaLeRobotZmqBridge(Node):  # 定义ROS2桥接节点类
             "right_outside_seq": self.state["right_outside_seq"],  # 新增
             "ts": self.state["timestamp"],  # 附带时间戳
         }
-        #self.get_logger().info(json.dumps(payload), throttle_duration_sec=1.0)
+        self.get_logger().info(json.dumps(payload), throttle_duration_sec=1.0)
         self.zmq_pub.send_string(json.dumps(payload))  # 序列化为JSON字符串并广播
 
     def recv_cmd_loop(self):  # 后台线程：持续接收LeRobot发来的控制指令
@@ -236,6 +236,12 @@ class UmaLeRobotZmqBridge(Node):  # 定义ROS2桥接节点类
                 for side, sl in (("left", slice(0, 6)), ("right", slice(7, 13))):
                     dp = np.array(action[sl][:3], dtype=float)
                     dr = np.array(action[sl][3:6], dtype=float)
+
+                    # 【新增死区判断】若平移增量 < 0.05mm 且旋转增量 < 0.0005rad（约0.03度）
+                    # 直接清空插值目标，让 200Hz 定时器停止发增量，由底层伺服维持当前关节角锁定
+                    if np.linalg.norm(dp) < 5e-5 and np.linalg.norm(dr) < 5e-4:
+                        self.interp[side]["target"] = None
+                        continue
 
                     # 以当前真实末端位姿为起点，计算 50ms 后的目标绝对位姿
                     curr = self.state[f"{side}_ee"]
